@@ -382,8 +382,10 @@ function pointerVelocityBoost(deltaX, deltaY, elapsedMs) {
   return Math.max(0.9, Math.min(3.1, 1 + (Math.hypot(deltaX, deltaY) / seconds) * 0.22));
 }
 
-function createWorkspaceTileWidget(React, relay, navigation) {
+function createWorkspaceTileWidget(React, ctx) {
+  const { relay } = ctx;
   const h = React.createElement;
+  const AgentWindow = createAgentWindow(React, ctx);
   const noop = () => () => {};
 
   function useStore(store) {
@@ -498,7 +500,13 @@ function createWorkspaceTileWidget(React, relay, navigation) {
     defaultSize: { w: 9, h: 9 },
     minSize: { w: 6, h: 6 },
     pin: { menu: "Workspace", list: listWorkspaces },
-    Component: function WorkspaceTile({ instance, onUpdateState }) {
+    // Right-click → Switch workspace while the tile's workspace is listed.
+    switchLabel: "Switch workspace",
+    switchable: (instance) => {
+      const current = relay.snapshot()?.session?.sidebarPreferences?.snapshot();
+      return current?.status === "ready" && (current.data?.sections ?? []).some((section) => section.id === instance.state?.workspaceId);
+    },
+    Component: function WorkspaceTile({ instance, onUpdateState, navigation: visit, pins, switching, onSwitchDone }) {
       const relaySnapshot = useStore(relay);
       const session = relaySnapshot.session;
       const preferences = useStore(session.sidebarPreferences);
@@ -514,20 +522,14 @@ function createWorkspaceTileWidget(React, relay, navigation) {
       const cubeRef = React.useRef(null);
       const lastPointer = React.useRef(null);
 
-      const viewer = relaySnapshot.viewer;
       const workspaceId = instance.state?.workspaceId;
       const workspace = (preferences?.data?.sections ?? []).find((section) => section.id === workspaceId);
-      const assignments = preferences?.data?.assignments ?? {};
-      const newest = workspace
-        ? list.channels
-            .filter((channel) => eligibleSolo(channel, viewer) && assignments[channel.id] === workspace.id)
-            .sort(compareRecent)[0]
-        : undefined;
+      const [windowOpen, setWindowOpen] = React.useState(false);
       const loading = list.status !== "ready" || preferences?.status !== "ready";
       const workspaceName = workspace?.name ?? (loading ? "Loading…" : "Workspace unavailable");
       const customName = typeof instance.state?.name === "string" && instance.state.name.trim() ? instance.state.name : null;
       const label = workspace && customName ? customName : workspaceName;
-      const enabled = !!newest;
+      const enabled = !!workspace;
 
       // Inline rename, like the checklist's fields: click the shown
       // name; Enter or blur saves, Escape cancels, an empty name (or the
@@ -559,32 +561,28 @@ function createWorkspaceTileWidget(React, relay, navigation) {
         setEditing(label);
       };
       // A double-click on the title renames; a single click anywhere
-      // opens. Opening leaves Home, so a single click on the title waits out
-      // the double-click window first (the chat pin's delay); clicks elsewhere open at once.
+      // opens its chats window. A single click on the title waits out the
+      // double-click window first (the chat pin's delay); clicks elsewhere open at once.
       const titleOpen = React.useRef(0);
       React.useEffect(() => () => window.clearTimeout(titleOpen.current), []);
 
+      // The agent card's See chats window, for this workspace's chats.
       const open = () => {
-        if (!newest) return;
-        void navigation.open({
-          version: 1,
-          kind: "conversation",
-          scope: { viewer, communityOrigin: relaySnapshot.origin },
-          channelId: newest.id,
-        });
+        if (workspace) setWindowOpen(true);
       };
 
       // A div, not a button: the canvas starts a drag only outside controls.
       // As Berd's useWidgetActivationGuard does, a press that moved is a drag,
-      // not a click.
-      return h(
+      // not a click. The window is beside the tile, not in it, so its
+      // clicks don't reach the tile's.
+      const tile = h(
         "div",
         {
+          // Not "button": the canvas doesn't drag from buttons (INTERACTIVE).
           role: "link",
           tabIndex: enabled ? 0 : -1,
           "aria-disabled": enabled ? undefined : true,
-          "aria-label": workspace ? `Open newest chat in ${workspace.name}` : label,
-          title: workspace && !newest ? "No chats yet" : undefined,
+          "aria-label": workspace ? `Chats in ${workspace.name}` : label,
           "data-workspace-tile": workspaceId ?? "",
           onPointerDown: (event) => {
             press.current = { x: event.clientX, y: event.clientY };
@@ -729,6 +727,28 @@ function createWorkspaceTileWidget(React, relay, navigation) {
             h(TileArt, { cubeRef, seedId: workspaceId ?? "", seedName: loading ? null : workspaceName }),
           ),
         ),
+      );
+      return h(
+        React.Fragment,
+        null,
+        tile,
+        windowOpen && workspace
+          ? h(AgentWindow, { workspace: { id: workspace.id, name: workspace.name }, visit, pins, onClose: () => setWindowOpen(false) })
+          : null,
+        // Switch: point this tile at another workspace in place. The new
+        // state is just the workspace, so a custom name goes.
+        switching && workspace
+          ? h(AgentWindow.Pick, {
+              title: "Switch workspace",
+              options: orderedWorkspaces(preferences.data).map((item) => ({ key: item.id, label: item.name, current: item.id === workspace.id })),
+              onPick: (id) => {
+                onUpdateState({ workspaceId: id });
+                onSwitchDone?.();
+                showHomeToast("Pin switched");
+              },
+              onClose: () => onSwitchDone?.(),
+            })
+          : null,
       );
     },
   };
@@ -1182,10 +1202,13 @@ async function boundedRead(session, filter, limit, signal) {
 // `{ status: "loading" | "ready" | "error", threads }`; each thread is
 // `{ rootId, channelId, lastAt, name, createdAt }` (name "" when the root
 // couldn't be read). Off (`enabled` false): ready with none.
-function useAgentThreads(React, session, agent, enabled) {
+// With `channelIds` (ids joined by ","; a workspace's chats) it reads the
+// newest messages in those chats instead (`#h`), any author, the same way.
+function useAgentThreads(React, session, agent, enabled, channelIds) {
   const [state, setState] = React.useState(() => ({ status: enabled ? "loading" : "ready", threads: [] }));
   React.useEffect(() => {
-    if (!enabled || !agent || typeof session?.read !== "function") {
+    const inChats = channelIds === undefined ? null : new Set(channelIds.split(",").filter(Boolean));
+    if (!enabled || (inChats ? !inChats.size : !agent) || typeof session?.read !== "function") {
       setState({ status: "ready", threads: [] });
       return;
     }
@@ -1193,13 +1216,15 @@ function useAgentThreads(React, session, agent, enabled) {
     const { signal } = controller;
     setState({ status: "loading", threads: [] });
     (async () => {
-      const replies = await boundedRead(session, { kinds: THREAD_KINDS, authors: [agent] }, AGENT_THREAD_READ, signal);
+      const filter = inChats ? { kinds: THREAD_KINDS, "#h": [...inChats] } : { kinds: THREAD_KINDS, authors: [agent] };
+      const replies = await boundedRead(session, filter, AGENT_THREAD_READ, signal);
       const byRoot = new Map();
       for (const event of replies ?? []) {
-        if (event.pubkey !== agent) continue;
+        if (!inChats && event.pubkey !== agent) continue;
         const ref = threadReferenceOf(event.tags);
         const channels = (event.tags ?? []).filter(([name]) => name === "h");
         if (!ref || channels.length !== 1 || !channels[0][1]) continue;
+        if (inChats && !inChats.has(channels[0][1])) continue;
         const current = byRoot.get(ref.rootId);
         if (!current || event.created_at > current.lastAt)
           byRoot.set(ref.rootId, { rootId: ref.rootId, channelId: channels[0][1], lastAt: event.created_at });
@@ -1229,7 +1254,7 @@ function useAgentThreads(React, session, agent, enabled) {
       setState({ status: "error", threads: [] });
     });
     return () => controller.abort();
-  }, [session, agent, enabled]);
+  }, [session, agent, enabled, channelIds]);
   return state;
 }
 
@@ -1297,6 +1322,15 @@ function createAgentWindow(React, ctx) {
     );
   }
   const Dialog = ui?.Dialog ?? PlainDialog;
+
+  // A pinned row's pin fills solid.
+  const pinIcon = (filled) => h(
+    "svg",
+    { "aria-hidden": true, width: 14, height: 14, viewBox: "0 0 24 24", fill: filled ? "currentColor" : "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round" },
+    // Lucide's Pin.
+    h("path", { d: "M12 17v5" }),
+    h("path", { d: "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" }),
+  );
 
   // A thread row's channel, named as its pins name it: `#name` for a
   // channel, a Solo chat's own name, else the chat's members.
@@ -1375,7 +1409,11 @@ function createAgentWindow(React, ctx) {
   // With `members` (a DM pin: its other members' keys, sorted and joined by
   // ",") the rows are the chats with exactly those members. `agent.person`
   // (no agent among them) hides Working/Idle, New chat and Edit agent.
-  return function AgentWindow({ agent, isWorking: working, pins, switchPin, allChats, onClose }) {
+  // `workspace` (`{ id, name }`, a workspace tile; no `agent`) lists that
+  // workspace's chats and the threads in them, newest first, with New chat
+  // filed there: Buzz's New chat editor (`visit`, the page's navigation)
+  // with the workspace picked, else Messages' New chat page with it.
+  function AgentWindow({ agent, workspace, visit, isWorking: working, pins, switchPin, allChats, onClose }) {
     const read = () => ctx.relay.snapshot();
     const relaySnapshot = React.useSyncExternalStore(ctx.relay.subscribe, read, read);
     const session = relaySnapshot.session;
@@ -1395,7 +1433,7 @@ function createAgentWindow(React, ctx) {
       },
       [session],
     );
-    const readWorking = () => agentWorkingChannels(session, agent.pubkey);
+    const readWorking = () => (workspace ? "" : agentWorkingChannels(session, agent.pubkey));
     const workingIn = new Set(
       React.useSyncExternalStore(subscribeWorking, readWorking, readWorking)
         .split(",")
@@ -1417,7 +1455,9 @@ function createAgentWindow(React, ctx) {
       list.status === "ready"
         ? list.channels
             .filter((channel) =>
-              switchPin?.members
+              workspace
+                ? eligibleSolo(channel, viewer) && preferences?.data?.assignments?.[channel.id] === workspace.id
+                : switchPin?.members
                 ? (eligibleSolo(channel, viewer) || (channel.channelType === "dm" && !channel.archived)) &&
                   chatOthers(channel, viewer).sort().join(",") === switchPin.members
                 : allChats || switchPin
@@ -1432,7 +1472,15 @@ function createAgentWindow(React, ctx) {
     // (switchPin.members).
     const withThreads = !switchPin?.members;
     const [tab, setTab] = React.useState("all");
-    const threadList = useAgentThreads(React, session, agent.pubkey, withThreads);
+    const threadList = useAgentThreads(
+      React,
+      session,
+      agent?.pubkey,
+      withThreads,
+      workspace ? chats.map((chat) => chat.id).sort().join(",") : undefined,
+    );
+    const NewChat = ctx.conversation?.ui?.NewChat;
+    const [composing, setComposing] = React.useState(false);
     const channelOf = new Map(list.status === "ready" ? list.channels.map((channel) => [channel.id, channel]) : []);
     const threads = threadList.threads
       .filter((thread) => viewerIn(channelOf.get(thread.channelId), viewer))
@@ -1466,8 +1514,8 @@ function createAgentWindow(React, ctx) {
 
     // The agent's photo (its still picture: a pack avatar's poster),
     // name and Working/Idle.
-    const photo = agent.picture ? avatarAnimation(agent.picture)?.poster ?? agent.picture : null;
-    const title = h(
+    const photo = agent?.picture ? avatarAnimation(agent.picture)?.poster ?? agent.picture : null;
+    const title = workspace ? h("span", { "data-workspace-window-title": "" }, workspace.name) : h(
       "span",
       { style: { display: "inline-flex", alignItems: "center", gap: "var(--space-3)", minWidth: 0 } },
       photo
@@ -1503,6 +1551,7 @@ function createAgentWindow(React, ctx) {
     // plugin guide's `solo-draft` route; Buzz channel-navigation/routes.ts
     // soloDraftTarget). Its first Send creates the chat.
     const newChat = () => {
+      if (workspace && NewChat && visit) return setComposing(true);
       onClose();
       void ctx.navigation.open({
         version: 1,
@@ -1510,7 +1559,7 @@ function createAgentWindow(React, ctx) {
         pluginId: "buzz.channels",
         pageId: "channels",
         scope: { viewer, communityOrigin: origin },
-        route: { version: 1, params: { kind: "solo-draft", agent: agent.pubkey } },
+        route: { version: 1, params: workspace ? { kind: "solo-draft", project: workspace.id } : { kind: "solo-draft", agent: agent.pubkey } },
       });
     };
     // Edit agent: 1.0.14's Agents page has no edit-only route (bundled/agents/
@@ -1526,13 +1575,13 @@ function createAgentWindow(React, ctx) {
         route: { version: 1, params: { agent: agent.pubkey } },
       });
     };
-    const actions = agent.person ? null : h(
+    const actions = agent?.person ? null : h(
       "div",
       { style: { display: "flex", gap: "var(--space-2)", marginBottom: "var(--space-3)" } },
       viewer && origin
         ? h("button", { type: "button", "data-agent-window-new-chat": "", "data-agent-window-action": "", onClick: newChat }, "New chat")
         : null,
-      h("button", { type: "button", "data-agent-window-edit": "", "data-agent-window-action": "", onClick: editAgent }, "Edit agent"),
+      workspace ? null : h("button", { type: "button", "data-agent-window-edit": "", "data-agent-window-action": "", onClick: editAgent }, "Edit agent"),
     );
     const rowPinStyle = (pinned) => ({
       flexShrink: 0,
@@ -1548,14 +1597,6 @@ function createAgentWindow(React, ctx) {
       color: pinned ? "var(--text-primary)" : "var(--text-secondary)",
       cursor: pinned ? "default" : "pointer",
     });
-    // A pinned row's pin fills solid.
-    const pinIcon = (filled) => h(
-      "svg",
-      { "aria-hidden": true, width: 14, height: 14, viewBox: "0 0 24 24", fill: filled ? "currentColor" : "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round" },
-      // Lucide's Pin.
-      h("path", { d: "M12 17v5" }),
-      h("path", { d: "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" }),
-    );
 
     // A thread row opens the thread at its root, as a message pin does;
     // its pin adds a message pin for the root (the pinned-thread widget).
@@ -1581,7 +1622,7 @@ function createAgentWindow(React, ctx) {
         channelName: chat ? chatName(chat) : "",
         preview: thread.name.slice(0, MESSAGE_PREVIEW_CHARS) || "Thread",
         ...(Number.isFinite(thread.createdAt) ? { createdAt: thread.createdAt } : {}),
-        ...(agent.person ? {} : { agentPubkey: agent.pubkey }),
+        ...(!agent || agent.person ? {} : { agentPubkey: agent.pubkey }),
       };
       return h(
         "li",
@@ -1677,7 +1718,22 @@ function createAgentWindow(React, ctx) {
         : null;
 
     let body;
-    if (list.status === "error") body = h("p", { style: { ...muted, margin: 0 } }, "Chats couldn’t load.");
+    // New chat in a workspace: Buzz's editor in place of the list. Once
+    // the chat exists, it opens when it's filed (openCreatedChat).
+    if (composing)
+      body = h(
+        "div",
+        { "data-workspace-window-new-chat": "", style: { userSelect: "text" } },
+        h(NewChat, {
+          visit,
+          initialWorkspaceId: workspace.id,
+          onCreated: (result) => {
+            onClose();
+            openCreatedChat(ctx, result);
+          },
+        }),
+      );
+    else if (list.status === "error") body = h("p", { style: { ...muted, margin: 0 } }, "Chats couldn’t load.");
     else if (list.status !== "ready") body = h("p", { style: { ...muted, margin: 0 } }, "Loading chats…");
     else
       // New chat and Edit agent sit above the list.
@@ -1742,7 +1798,9 @@ function createAgentWindow(React, ctx) {
             : h(
                 "p",
                 { "data-agent-window-empty": "", style: { ...muted, margin: 0 } },
-                shownTab === "threads" ? `No threads with ${agent.name} yet.` : `No chats with ${agent.name} yet.`,
+                workspace
+                  ? shownTab === "threads" ? `No threads in ${workspace.name} yet.` : `No chats in ${workspace.name} yet.`
+                  : shownTab === "threads" ? `No threads with ${agent.name} yet.` : `No chats with ${agent.name} yet.`,
               ),
         threadNote,
       );
@@ -1752,11 +1810,54 @@ function createAgentWindow(React, ctx) {
     // don't start a drag or open the Pin menu.
     return h(
       "span",
-      { "data-agent-window": agent.pubkey, onPointerDown: stop, onContextMenu: stop },
+      { "data-agent-window": workspace ? "" : agent.pubkey, "data-workspace-window": workspace?.id, onPointerDown: stop, onContextMenu: stop },
       h("style", null, AGENT_WINDOW_CSS),
       h(Dialog, { open: true, onOpenChange: (next) => !next && onClose(), title }, body),
     );
-  };
+  }
+
+  // Switch on a workspace tile or an agent card: the same window with one
+  // row per choice (`options`: `{ key, label, current }`). A row is "Pin
+  // here"; the pin's own choice shows "Pinned here", disabled.
+  function PickWindow({ title, options, empty, onPick, onClose }) {
+    return h(
+      "span",
+      { "data-switch-window": "", onPointerDown: stop, onContextMenu: stop },
+      h("style", null, AGENT_WINDOW_CSS),
+      h(
+        Dialog,
+        { open: true, onOpenChange: (next) => !next && onClose(), title },
+        options.length
+          ? h(
+              "ul",
+              { style: { listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: "var(--space-2)", minWidth: 0 } },
+              options.map((option) =>
+                h(
+                  "li",
+                  { key: option.key, "data-agent-window-row": option.key, className: "ui-card", style: { display: "flex", minWidth: 0, margin: 0, padding: 0, overflow: "hidden" } },
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      "data-switch-option": option.key,
+                      "aria-label": option.current ? `${option.label} is pinned here` : `Pin ${option.label} here`,
+                      title: option.current ? "Pinned here" : "Pin here",
+                      disabled: option.current,
+                      onClick: () => onPick(option.key),
+                      style: { flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 8, margin: 0, padding: "var(--space-3)", border: 0, borderRadius: 0, background: "none", color: "var(--text-primary)", font: "inherit", textAlign: "left", cursor: option.current ? "default" : "pointer" },
+                    },
+                    h("span", { style: { ...pinLine, flex: 1, fontSize: "0.875rem", fontWeight: 500, lineHeight: "1.25rem" } }, option.label),
+                    h("span", { style: { display: "grid", placeItems: "center", color: option.current ? "var(--text-primary)" : "var(--text-secondary)" } }, pinIcon(option.current)),
+                  ),
+                ),
+              ),
+            )
+          : h("p", { style: { ...muted, margin: 0 } }, empty),
+      ),
+    );
+  }
+  AgentWindow.Pick = PickWindow;
+  return AgentWindow;
 }
 
 // Agent pin: one agent as its own animated Buzz character, its name below
@@ -1895,7 +1996,13 @@ function createAgentPinWidget(React, ctx) {
         }));
       },
     },
-    Component: function AgentPinWidget({ instance, onUpdateState, pins }) {
+    // Right-click → Switch agent while the card's agent is listed.
+    switchLabel: "Switch agent",
+    switchable: (instance) => {
+      const snapshot = agents.snapshot();
+      return snapshot.status === "ready" && snapshot.agents.some((agent) => agent.pubkey === instance.state?.agentPubkey);
+    },
+    Component: function AgentPinWidget({ instance, onUpdateState, pins, switching, onSwitchDone }) {
       const readAgents = () => agents.snapshot();
       const snapshot = React.useSyncExternalStore(agents.subscribe, readAgents, readAgents);
       const readRelay = () => relay.snapshot();
@@ -2075,6 +2182,24 @@ function createAgentPinWidget(React, ctx) {
         windowOpen
           ? h(AgentWindow, { agent, pins, allChats: true, onClose: () => {
                 setWindowOpen(false);
+                setHovered(false);
+              },
+            })
+          : null,
+        // Switch: point this card at another agent in place. The new state
+        // is just the agent, so anything kept for the old one goes with it.
+        switching
+          ? h(AgentWindow.Pick, {
+              title: "Switch agent",
+              options: snapshot.agents.map((item) => ({ key: item.pubkey, label: item.name, current: item.pubkey === agent.pubkey })),
+              onPick: (key) => {
+                onUpdateState({ agentPubkey: key });
+                onSwitchDone?.();
+                setHovered(false);
+                showHomeToast("Pin switched");
+              },
+              onClose: () => {
+                onSwitchDone?.();
                 setHovered(false);
               },
             })
@@ -3808,7 +3933,7 @@ function createSkillWidget(React, ctx) {
 
 // Every widget kind. The first five are also the starting layout, in order.
 function createKinds(React, ctx) {
-  return [createClockWidget(React), createWorkspacesWidget(React, ctx.relay, ctx.navigation), createAgentsWidget(React, ctx), createStickyNoteWidget(React), createChecklistWidget(React), createPhotoWidget(React), createChatPinWidget(React, ctx), createWorkspaceTileWidget(React, ctx.relay, ctx.navigation), createSkillWidget(React, ctx), createAgentPinWidget(React, ctx), createComposerWidget(React, ctx), createMessagePinWidget(React, ctx)].filter(Boolean);
+  return [createClockWidget(React), createWorkspacesWidget(React, ctx.relay, ctx.navigation), createAgentsWidget(React, ctx), createStickyNoteWidget(React), createChecklistWidget(React), createPhotoWidget(React), createChatPinWidget(React, ctx), createWorkspaceTileWidget(React, ctx), createSkillWidget(React, ctx), createAgentPinWidget(React, ctx), createComposerWidget(React, ctx), createMessagePinWidget(React, ctx)].filter(Boolean);
 }
 
 // ---------------------------------------------------------------------------
@@ -4580,7 +4705,7 @@ function createHomePage(React, builtinKinds, registry) {
   // pointer-down outside it or Escape closes it. It sits in the page, placed
   // from the page's own box, so no host transform can offset it. A chat or
   // message pin also gets a "Switch" pill above it (`onSwitch`).
-  function UnpinPill({ x, y, onUnpin, onSwitch, onClose }) {
+  function UnpinPill({ x, y, onUnpin, onSwitch, switchLabel = "Switch", onClose }) {
     const pill = React.useRef(null);
     useDismiss(React, pill, onClose);
     return h(
@@ -4599,7 +4724,7 @@ function createHomePage(React, builtinKinds, registry) {
               },
               style: { ...inversePill, padding: "0.5rem 1rem", fontSize: "0.875rem" },
             },
-            "Switch",
+            switchLabel,
           )
         : null,
       h(
@@ -5370,6 +5495,7 @@ function createHomePage(React, builtinKinds, registry) {
               const kind = kindsByType.get(instance.type);
               return kind?.switchable?.(instance) ? () => setSwitching(instance.id) : undefined;
             })(),
+            switchLabel: kindsByType.get(instances.find((item) => item.id === pill.id).type)?.switchLabel,
             onClose: closePill,
           })
         : null,
