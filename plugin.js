@@ -4339,23 +4339,30 @@ const newInstanceId = (type) =>
   `${type}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
 // Adds a message pin to the saved instances, from outside Home (a message's
-// ⋯ menu), so it shows next time Home opens. No spot: Home gives it the first
+// ⋯ menu), so it shows next time Home opens. Returns "added", "already" (on
+// Home already) or false (couldn't save). No spot: Home gives it the first
 // free one, as it does every instance without a spot. A message already
 // pinned isn't added again, like a pinned row in the Pin menu. Home, if it's
 // mounted, rereads the instances on INSTANCES_EVENT (this window) or a
 // `storage` event (another window).
 const INSTANCES_EVENT = "buzz-home:instances-changed";
-function pinMessageToHome(kindsByType, state) {
-  const kind = kindsByType.get(MESSAGE_KIND);
+function pinToHome(kindsByType, type, state, isPinned) {
+  const kind = kindsByType.get(type);
   if (!kind) return false;
   const { instances } = readInstances(kindsByType);
-  if (instances.some((instance) => instance.type === MESSAGE_KIND && instance.state?.messageId === state.messageId))
-    return true;
-  const instance = cleanInstance({ id: newInstanceId(MESSAGE_KIND), type: MESSAGE_KIND, w: kind.defaultSize.w, h: kind.defaultSize.h, state });
+  if (instances.some((instance) => instance.type === type && isPinned(instance.state ?? {}))) return "already";
+  const instance = cleanInstance({ id: newInstanceId(type), type, w: kind.defaultSize.w, h: kind.defaultSize.h, state });
   if (!writeStored(INSTANCES_KEY, [...instances, instance])) return false;
   window.dispatchEvent(new Event(INSTANCES_EVENT));
-  return true;
+  return "added";
 }
+const pinMessageToHome = (kindsByType, state) =>
+  pinToHome(kindsByType, MESSAGE_KIND, state, (pinned) => pinned.messageId === state.messageId);
+// A chat pin, the same `{ channelId }` state the Pin → Chat menu gives; a
+// chat already pinned (renamed or not) isn't added again.
+const CHAT_KIND = "chat";
+const pinChatToHome = (kindsByType, channelId) =>
+  pinToHome(kindsByType, CHAT_KIND, { channelId }, (pinned) => pinned.channelId === channelId);
 
 // Whether instance state `a` holds what option state `b` names: `b`'s keys
 // only, so a renamed chat pin (`customName`) still counts as that chat.
@@ -5388,6 +5395,13 @@ function isMessages(target) {
 
 export function apply(ctx) {
   const React = ctx.react;
+  // Lucide's Pin at Buzz's 14px menu icon size, for the sidebar row menu.
+  const PIN_MENU_ICON = React.createElement(
+    "svg",
+    { "aria-hidden": true, width: 14, height: 14, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round" },
+    React.createElement("path", { d: "M12 17v5" }),
+    React.createElement("path", { d: "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" }),
+  );
   const kinds = createKinds(React, ctx);
   // Created here if no provider loaded first; null if another version holds it.
   const registry = homeWidgetRegistry();
@@ -5430,6 +5444,68 @@ export function apply(ctx) {
         close();
       }, []);
       return null;
+    },
+  });
+
+  // "Pin to Home" in a channel or DM row's menu (right-click and ⋯ in the
+  // sidebar, and the channel header ⋯), after Mute. `sidebarRows` is typed
+  // in Buzz 1.0.14 (features/channel-navigation/sidebar-rows-service.ts) but
+  // not in the plugin guide, so a Buzz update may change it; without it,
+  // there's no menu item.
+  ctx.reflect?.get?.("sidebarRows")?.register?.({
+    version: 1,
+    id: "pin-to-home",
+    menuItems: (row) => [
+      {
+        id: "pin-to-home",
+        label: "Pin to Home",
+        icon: PIN_MENU_ICON,
+        onSelect: () => {
+          pinChatToHome(kindsByType, row.channel?.id ?? row.id);
+        },
+      },
+    ],
+  });
+
+  // "Pin to Home" shortcut (⌘⇧S / Ctrl+Shift+S, free in Buzz 1.0.14; the
+  // user can rebind it in Settings → Shortcuts): pins what's open, read from
+  // the preview `conversationFocus` service. A thread → a message pin for its
+  // root, as the message action makes; a chat (Solo too) → a chat pin, as
+  // the row menu makes. Works while typing, like Buzz's Activity chords.
+  ctx.shortcuts?.register?.({
+    id: "pin-to-home",
+    title: "Pin open chat or thread to Home",
+    binding: { key: "s", mod: true, shift: true },
+    allowInEditable: true,
+    run: async () => {
+      const focus = ctx.reflect?.get?.("conversationFocus")?.snapshot?.();
+      if (typeof focus?.channelId !== "string" || !focus.channelId) return showHomeToast("Open a chat or thread to pin it");
+      const told = { added: "Pinned to Home", already: "Already on Home" };
+      if (typeof focus.threadId !== "string" || !focus.threadId) {
+        const result = pinChatToHome(kindsByType, focus.channelId);
+        if (told[result]) showHomeToast(told[result]);
+        return;
+      }
+      // The root's text and time, as the message action takes them from
+      // the message; "Message" and no time if the read fails.
+      const session = ctx.relay?.snapshot?.()?.session;
+      const list = session?.channels?.list?.();
+      const channel = list?.status === "ready" ? list.channels.find((item) => item.id === focus.channelId) : undefined;
+      let root;
+      try {
+        [root] = (await session?.read?.([{ ids: [focus.threadId], kinds: THREAD_KINDS, limit: 1 }])) ?? [];
+      } catch (error) {
+        console.warn("[buzz-home] Could not read the thread's root:", error);
+      }
+      const preview = (root?.content ?? "").replace(/\s+/g, " ").trim().slice(0, MESSAGE_PREVIEW_CHARS);
+      const result = pinMessageToHome(kindsByType, {
+        channelId: focus.channelId,
+        messageId: focus.threadId,
+        channelName: channel ? chatName(channel) : "",
+        preview,
+        ...(Number.isFinite(root?.created_at) ? { createdAt: root.created_at } : {}),
+      });
+      if (told[result]) showHomeToast(told[result]);
     },
   });
 
