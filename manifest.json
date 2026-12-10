@@ -1,0 +1,9 @@
+{
+  "id": "datgrass.buzz-home",
+  "name": "Buzz Home",
+  "apiVersion": 1,
+  "description": "A Berd-style Home page that opens when Buzz starts.",
+  "host": {
+    "files": true
+  }
+}

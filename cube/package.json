@@ -1,0 +1,10 @@
+{
+  "name": "buzz-home-cube",
+  "private": true,
+  "description": "Builds the generated cube section at the end of ../plugin.js. Run: npm ci && node build.mjs (or node build.mjs --check).",
+  "type": "module",
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "three": "0.185.1"
+  }
+}
