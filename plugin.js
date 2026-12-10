@@ -3212,6 +3212,80 @@ function PinBadge({ React, count }) {
   );
 }
 
+// Working/Idle on chat and message pins (T42), in the unread badge's spot:
+// shown only while nothing is unread, and only when the chat has an agent
+// member (one of Buzz's listed agents, or a profile Buzz marks `isAgent`).
+// Evidence is agentWorkingChannels's, for this chat. A chat pin counts work
+// anywhere in the chat, threads included. A message pin counts only its
+// thread, as Buzz's own thread view does (agents/thread-working.ts): local
+// work whose thread is the root, reported turns in it or with a request in
+// it, and typing in it.
+function chatAgentKeys(chat, viewer, agentList, profiles) {
+  const known = new Set(agentList?.status === "ready" ? agentList.agents.map((agent) => agent.pubkey) : []);
+  return chatOthers(chat, viewer).filter((key) => known.has(key) || profiles?.get?.(key)?.isAgent === true);
+}
+
+function pinWorking(session, channelId, agentKeys, rootId) {
+  const agentsHere = new Set(agentKeys);
+  const inThread = (root) => rootId === undefined || root === rootId;
+  const activity = session.agentActivity?.snapshot?.() ?? {};
+  for (const row of activity.local ?? [])
+    if (row.channelId === channelId && (row.state === "waiting" || row.state === "working"))
+      if (rootId === undefined || row.threadRootId === rootId || row.physicalThreadRootId === rootId) return true;
+  if (activity.status === "listening") {
+    for (const turn of activity.turns ?? [])
+      if (turn.channelId === channelId && turn.state === "working")
+        if (inThread(turn.threadRootId) || (turn.requests ?? []).some((request) => request.threadRootId === rootId)) return true;
+    for (const entry of activity.typing ?? [])
+      if (entry.channelId === channelId && entry.working && inThread(entry.threadRootId)) return true;
+  }
+  // Session typing includes people; count agents only.
+  for (const entry of session.typing?.snapshot?.() ?? [])
+    if (entry.channelId === channelId && agentsHere.has(entry.pubkey) && inThread(entry.threadRootId)) return true;
+  return false;
+}
+
+// "working", "idle", or "" (no agent member: no status).
+function usePinStatus(React, session, chat, agentKeys, rootId) {
+  const keys = agentKeys.join(",");
+  const subscribe = React.useCallback(
+    (listener) => {
+      const stopActivity = session?.agentActivity?.subscribe?.(listener) ?? (() => {});
+      const stopTyping = session?.typing?.subscribe?.(listener) ?? (() => {});
+      return () => {
+        stopActivity();
+        stopTyping();
+      };
+    },
+    [session],
+  );
+  const chatId = chat?.id;
+  const read = React.useCallback(() => {
+    if (!chatId || !keys || !session) return "";
+    return pinWorking(session, chatId, keys.split(","), rootId) ? "working" : "idle";
+  }, [session, chatId, keys, rootId]);
+  return React.useSyncExternalStore(subscribe, read, read);
+}
+
+// The Agents widget's row status look: a green or grey dot and the word.
+function PinStatus({ React, status }) {
+  if (!status) return null;
+  const h = React.createElement;
+  const working = status === "working";
+  return h(
+    "span",
+    {
+      "data-status": status,
+      style: { display: "flex", alignItems: "center", gap: "0.375rem", fontSize: "0.75rem", flexShrink: 0, color: "var(--text-secondary)" },
+    },
+    h("span", {
+      "aria-hidden": true,
+      style: { width: 8, height: 8, borderRadius: "50%", background: working ? "var(--icon-success)" : "var(--border-standard)" },
+    }),
+    working ? "Working" : "Idle",
+  );
+}
+
 const renamed = (state, name) => {
   const next = { ...(state ?? {}) };
   if (name) next.customName = name;
@@ -3360,6 +3434,7 @@ function createChatPinWidget(React, ctx) {
       // Switch: See chats for this chat's agent (switchWindowFor).
       const readAgents = () => agents?.snapshot?.();
       const agentList = React.useSyncExternalStore(agents?.subscribe ?? noop, readAgents, readAgents);
+      const status = usePinStatus(React, session, chat, chatAgentKeys(chat, relaySnapshot.viewer, agentList, details.profiles));
       React.useEffect(() => {
         if (switching && list.status === "ready" && !chat) onSwitchDone?.();
       }, [switching, list.status, chat]);
@@ -3410,6 +3485,7 @@ function createChatPinWidget(React, ctx) {
               ? h(PinName, { React, value: customName, fallback: title, dataAttr: "data-chat-title", onEditStart: pinOpen.cancel, onRename: (name) => onUpdateState(renamed(instance.state, name)) })
               : h("span", { "data-chat-title": "", style: { ...pinLine, fontSize: "0.875rem", fontWeight: 500 } }, title),
           count: unreadCount,
+          status: unreadCount ? null : h(PinStatus, { React, status }),
           last: chat ? details.last : null,
           clamp: blurbClamp(instance),
           footer,
@@ -3494,6 +3570,7 @@ function createMessagePinWidget(React, ctx) {
 
       const readAgents = () => agents?.snapshot?.();
       const agentList = React.useSyncExternalStore(agents?.subscribe ?? noop, readAgents, readAgents);
+      const status = usePinStatus(React, session, chat, chatAgentKeys(chat, relaySnapshot.viewer, agentList, details.profiles), rootId);
       React.useEffect(() => {
         if (switching && list.status === "ready" && !chat) onSwitchDone?.();
       }, [switching, list.status, chat]);
@@ -3545,6 +3622,7 @@ function createMessagePinWidget(React, ctx) {
           h("span", { "aria-hidden": true, style: { color: "var(--text-secondary)", fontSize: "0.875rem" } }, "📌"),
           h(PinName, { React, value: customName, fallback: title, dataAttr: "data-message-title", onEditStart: pinOpen.cancel, onRename: (name) => onUpdateState(renamed(state, name)) }),
           h(PinBadge, { React, count: unreadCount }),
+          unreadCount ? null : h(PinStatus, { React, status }),
         ),
         h("span", { "data-message-preview": "", style: { ...blurbClamp(instance), fontSize: "0.8125rem", lineHeight: "1.125rem", color: "var(--text-secondary)" } }, preview),
         h(
