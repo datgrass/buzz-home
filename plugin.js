@@ -1345,7 +1345,7 @@ function createAgentWindow(React, ctx) {
   // chatPinFooter) with Working beside the badge, and the row's pin button
   // to its right. The card already has Buzz's standard border, so hover or
   // keyboard focus darkens it to Buzz's prominent border.
-  function ChatRow({ session, viewer, chat, preferences, busy, onOpen, pinButton }) {
+  function ChatRow({ session, viewer, chat, preferences, busy, onOpen, pinButton, idle }) {
     const details = useChatDetails(React, session, viewer, chat, true);
     const count = useUnreadCount(React, session, { kind: "channel", channelId: chat.id });
     return h(
@@ -1376,7 +1376,7 @@ function createAgentWindow(React, ctx) {
             color: "var(--text-primary)",
             font: "inherit",
             textAlign: "left",
-            cursor: "pointer",
+            cursor: idle ? "default" : "pointer",
           },
         },
         ...chatPinFace(React, {
@@ -1624,6 +1624,14 @@ function createAgentWindow(React, ctx) {
         ...(Number.isFinite(thread.createdAt) ? { createdAt: thread.createdAt } : {}),
         ...(!agent || agent.person ? {} : { agentPubkey: agent.pubkey }),
       };
+      // In a Switch, the row itself switches the pin (as its pin button
+      // does); the current pin's row does nothing.
+      const switchHere = () => {
+        if (pinned) return;
+        switchPin.set(MESSAGE_KIND, threadState);
+        onClose();
+        showHomeToast("Pin switched");
+      };
       return h(
         "li",
         { key: thread.rootId, "data-agent-window-row": thread.rootId, className: "ui-card", style: { display: "flex", alignItems: "flex-start", minWidth: 0, margin: 0, padding: 0, overflow: "hidden" } },
@@ -1632,8 +1640,8 @@ function createAgentWindow(React, ctx) {
           {
             type: "button",
             "data-agent-window-thread": thread.rootId,
-            onClick: () => openThread(thread),
-            style: { flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 4, margin: 0, padding: "var(--space-3)", border: 0, borderRadius: 0, background: "none", color: "var(--text-primary)", font: "inherit", textAlign: "left", cursor: "pointer" },
+            onClick: switchPin ? switchHere : () => openThread(thread),
+            style: { flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 4, margin: 0, padding: "var(--space-3)", border: 0, borderRadius: 0, background: "none", color: "var(--text-primary)", font: "inherit", textAlign: "left", cursor: switchPin && pinned ? "default" : "pointer" },
           },
           h(
             "span",
@@ -1661,11 +1669,7 @@ function createAgentWindow(React, ctx) {
                 title: switchPin ? (pinned ? "Pinned here" : "Pin here") : pinned ? "Pinned to Home" : "Pin to Home",
                 disabled: pinned,
                 onClick: () => {
-                  if (switchPin) {
-                    switchPin.set(MESSAGE_KIND, threadState);
-                    onClose();
-                    return showHomeToast("Pin switched");
-                  }
+                  if (switchPin) return switchHere();
                   pins.add(MESSAGE_KIND, threadState);
                   showHomeToast("Conversation pinned");
                 },
@@ -1758,6 +1762,14 @@ function createAgentWindow(React, ctx) {
                   : pinned
                     ? `${chatName(chat)} is pinned to Home`
                     : `Pin ${chatName(chat)} to Home`;
+                // In a Switch, the row itself switches the pin; the current
+                // pin's row does nothing.
+                const switchHere = () => {
+                  if (pinned) return;
+                  switchPin.set("chat", { channelId: chat.id });
+                  onClose();
+                  showHomeToast("Pin switched");
+                };
                 return h(ChatRow, {
                   key: chat.id,
                   session,
@@ -1765,7 +1777,8 @@ function createAgentWindow(React, ctx) {
                   chat,
                   preferences,
                   busy,
-                  onOpen: () => open(chat.id),
+                  onOpen: switchPin ? switchHere : () => open(chat.id),
+                  idle: !!switchPin && pinned,
                   pinButton:
                     switchPin || pins
                       ? h(
@@ -1777,11 +1790,7 @@ function createAgentWindow(React, ctx) {
                             title: switchPin ? (pinned ? "Pinned here" : "Pin here") : pinned ? "Pinned to Home" : "Pin to Home",
                             disabled: pinned,
                             onClick: () => {
-                              if (switchPin) {
-                                switchPin.set("chat", { channelId: chat.id });
-                                onClose();
-                                return showHomeToast("Pin switched");
-                              }
+                              if (switchPin) return switchHere();
                               pins.add("chat", pinState);
                               showHomeToast("Conversation pinned");
                             },
